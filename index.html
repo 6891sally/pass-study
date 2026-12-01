@@ -2,8 +2,11 @@
 <html lang="ko">
 <head>
 <script>
-/* ★ 설정: 앱스크립트 웹앱 URL을 붙여 넣으세요. 비워 두면 서버 없이 '데모 모드'로 동작해요. */
-const API_URL = "https://script.google.com/macros/s/AKfycbx7A5pazAWAbqxpvparcu55MvhgMOR8wgvYFUVaOSAwoKc9rGjsJpU-KpAO9I4YCg2Q/exec";
+/* ★ 설정 (둘 중 하나만 쓰세요. 둘 다 비워 두면 서버 없이 '데모 모드'로 동작해요.)
+   FIREBASE_CONFIG: 파이어베이스 웹 앱 설정 객체 { apiKey, authDomain, projectId, ... }
+   API_URL: 구글 앱스크립트 웹앱 주소 (…/exec)                                      */
+const FIREBASE_CONFIG = {"apiKey":"AIzaSyAUOpck-u8LI8vb1AL2mMyONpWnupXM4E0","authDomain":"pass-study.firebaseapp.com","projectId":"pass-study","storageBucket":"pass-study.firebasestorage.app","messagingSenderId":"538132973638","appId":"1:538132973638:web:55093b4e8085ba52c26247"};
+const API_URL = "";
 </script>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
@@ -219,6 +222,19 @@ table.t th{ background:#f2f3f5; font-weight:800; }
 <div id="busy" hidden><div>잠시만요…</div></div>
 <div id="toast" hidden></div>
 
+<!-- 파이어베이스 SDK (FIREBASE_CONFIG가 있을 때만 불러와요) -->
+<script type="module">
+if (typeof FIREBASE_CONFIG !== 'undefined' && FIREBASE_CONFIG) {
+  try {
+    const base = 'https://www.gstatic.com/firebasejs/10.12.2/';
+    const [app, auth, fs] = await Promise.all([import(base + 'firebase-app.js'), import(base + 'firebase-auth.js'), import(base + 'firebase-firestore.js')]);
+    const a = app.initializeApp(FIREBASE_CONFIG);
+    window.FB = Object.assign({}, auth, fs, { auth: auth.getAuth(a), db: fs.getFirestore(a) });
+    window.dispatchEvent(new Event('fb-ready'));
+  } catch (e) { console.error(e); window.dispatchEvent(new Event('fb-fail')); }
+}
+</script>
+
 <!-- 데모 모드용 문제 (문제은행 TSV 그대로) -->
 <script type="text/plain" id="demo-tsv">
 </script>
@@ -232,7 +248,7 @@ var CORE = (function () {
     '문제': ['세트ID', '세트이름', '영역번호', '영역', '배지', '번호', '유형', '문제', '정답', '인정답', '핵심낱말', '필요개수', '칸이름', '보기', '해설', '공개'],
     '세트설정': ['세트ID', '상태', '통과기준', '영역순서잠금', '종합시험사용', '종합시험문항수', '시험코드'],
     '학생': ['번호', '이름', '비밀번호'],
-    '응시기록': ['응시ID', '시각', '번호', '세트ID', '영역번호', '점수', '맞은 수', '전체 수', '통과여부', '탭이탈횟수', '빠른답횟수', '소요초', '출제문항'],
+    '응시기록': ['응시ID', '시각', '번호', '세트ID', '영역번호', '점수', '맞은 수', '전체 수', '통과여부', '탭이탈횟수', '빠른답횟수', '소요초', '출제문항', '힌트사용'],
     '답안기록': ['응시ID', '번호', '문제번호', '유형', '학생답', '자동판정', '교사판정', '최종판정'],
     '진도': ['번호', '세트ID', '영역번호', '상태', '응시횟수', '최고점', '마지막점수', '오답목록'],
     '마감일': ['세트ID', '영역번호', '마감일']
@@ -263,10 +279,10 @@ var CORE = (function () {
     q.boxes = q.type === '여러답' ? (q.need || q.labels.length || splitList(q.answer, ';').length) : 1;
     return q;
   }
-  // 시험용: 정답·인정답·핵심낱말·해설을 뺀 문제
+  // 시험용: 정답·인정답·핵심낱말·해설을 뺀 문제 (힌트용 초성·첫 글자만 함께 보내요)
   function safeQ(q) {
     return { id: q.id, area: q.area, areaName: q.areaName, badge: q.badge, type: q.type, text: q.text,
-      boxes: q.boxes, labels: q.labels, choices: shuffle(q.choices.slice()) };
+      boxes: q.boxes, labels: q.labels, choices: shuffle(q.choices.slice()), hints: hintData(q) };
   }
 
   /* ---------- 채점 ---------- */
@@ -358,6 +374,12 @@ var CORE = (function () {
     if (q.type === '서술') return splitList(q.keywords, '|').map(function (g) { return splitList(g, '/')[0] || ''; });
     if (q.type === '순서') return splitList(q.answer, '→');
     return [];
+  }
+  // 힌트 자료: 힌트1 초성, 힌트2 첫 글자 (순서는 앞의 카드 1~2장)
+  function hintData(q) {
+    var tg = hintTargets(q);
+    return { order: q.type === '순서' ? tg.slice(0, 2) : [], cho: q.type === '순서' ? [] : tg.map(chosung),
+      first: q.type === '순서' ? [] : tg.map(firstLetter), need: q.type === '서술' ? (q.need || tg.length) : 0 };
   }
   function correctAnswer(q) {
     if (q.type === '순서') return splitList(q.answer, '→');
@@ -462,7 +484,7 @@ var CORE = (function () {
     var list = areas.map(function (a) {
       var p = prog[a.area], stored = p ? str(p['상태']) : '학습중';
       var state = stored;
-      if (stored !== '통과' && cv.orderLock && !prevOk) state = '잠김';
+      if (examOn && stored !== '통과' && cv.orderLock && !prevOk) state = '잠김';  // 학습만 열린 세트는 잠그지 않아요
       var done = examOn ? stored === '통과' : (stored === '통과' || stored === '시험가능' || stored === '재시험대기');
       prevOk = prevOk && done;
       if (stored === '통과') passed++;
@@ -492,11 +514,15 @@ var CORE = (function () {
     if (c['상태'] === '비공개' || !questions(db, setId).length) throw fail('지금은 열려 있지 않은 문제 세트예요.');
   }
 
-  /* ---------- 인증 ---------- */
+  /* ---------- 인증 ----------
+     env.authNo: 로그인을 다른 곳(파이어베이스)에서 이미 확인한 학생 번호
+     env.teacherOk: 선생님 로그인을 이미 확인함                                   */
+  var curEnv = {};
   function student(db, req) {
-    var no = str(req.no);
+    var no = str(curEnv.authNo || req.no);
     var s = T(db, '학생').filter(function (r) { return str(r['번호']) === no; })[0];
     if (!s) throw fail('번호나 비밀번호가 맞지 않아요.', { auth: true });
+    if (curEnv.authNo) return { no: no, name: str(s['이름']) };
     if (str(s['비밀번호']) === '') throw fail('처음 들어왔어요. 비밀번호를 먼저 정하세요.', { auth: true, needSetup: true });
     if (pad4(s['비밀번호']) !== pad4(req.pw) || str(req.pw) === '') throw fail('번호나 비밀번호가 맞지 않아요.', { auth: true });
     return { no: no, name: str(s['이름']) };
@@ -507,6 +533,7 @@ var CORE = (function () {
     if (/^(\d)\1{3}$/.test(pw) || ['1234', '4321', '0123', '9876'].indexOf(pw) >= 0) throw fail('너무 쉬운 비밀번호예요. 다른 숫자로 정하세요.');
   }
   function teacher(env, req) {
+    if (env.teacherOk) return;
     if (!env.teacherPw) throw fail('교사 비밀번호(TEACHER_PW)가 아직 설정되지 않았어요.');
     if (str(req.tpw) !== str(env.teacherPw)) throw fail('선생님 비밀번호가 맞지 않아요.', { auth: true });
   }
@@ -649,7 +676,8 @@ var CORE = (function () {
     if (!a) throw fail('영역을 찾을 수 없어요.');
     if (a.state === '통과') throw fail('이미 통과한 시험이에요.');
     if (a.state === '재시험대기') throw fail('오답 다시 풀기를 먼저 끝내야 재시험을 볼 수 있어요.');
-    if (a.state !== '시험가능') throw fail(area === ALL ? '모든 영역을 통과해야 종합 시험을 볼 수 있어요.' : '먼저 학습을 한 바퀴 끝내세요.');
+    if (a.state === '잠김') throw fail(area === ALL ? '모든 영역을 통과해야 종합 시험을 볼 수 있어요.' : '앞 영역을 먼저 통과해야 열려요.');
+    if (a.state !== '시험가능' && a.state !== '학습중') throw fail('지금은 시험을 볼 수 없어요.');
     var code = str(info.cfg['시험코드']);
     if (code && norm(req.code) !== norm(code)) throw fail(str(req.code) ? '시험 코드가 맞지 않아요.' : '시험 코드를 입력하세요.', { needCode: true });
 
@@ -684,8 +712,9 @@ var CORE = (function () {
     });
     var total = ids.length, mark = num(getConfig(db, setId)['통과기준'], 70);
     var score = scoreOf(correct, total), passed = isPass(correct, total, mark);
-    att['점수'] = String(score); att['맞은 수'] = String(correct); att['통과여부'] = passed ? '통과' : '불통과';
+    att['점수'] = String(score); att['맞은 수'] = String(correct); att['통과여부'] = passed ? '통과' : '미통과';
     att['탭이탈횟수'] = String(num(req.tabLeaves, 0)); att['빠른답횟수'] = String(num(req.fastCount, 0));
+    att['힌트사용'] = String(num(req.hintCount, 0));
     att['소요초'] = String(Math.round((env.now - attemptMs(att['응시ID'])) / 1000));
     put(db, '응시기록', att);
     applyResult(db, att, wrong, passed, score, true);
@@ -785,7 +814,7 @@ var CORE = (function () {
       return str(r['번호']) === no && str(r['세트ID']) === setId && str(r['영역번호']) === area;
     }).map(function (r) {
       return { id: str(r['응시ID']), time: str(r['시각']), score: str(r['점수']), correct: str(r['맞은 수']), total: str(r['전체 수']),
-        result: str(r['통과여부']), tab: str(r['탭이탈횟수']), fast: str(r['빠른답횟수']), secs: str(r['소요초']),
+        result: str(r['통과여부']), tab: str(r['탭이탈횟수']), fast: str(r['빠른답횟수']), secs: str(r['소요초']), hint: str(r['힌트사용']),
         flag: suspicious(r) };
     });
     return { attempts: list };
@@ -828,7 +857,7 @@ var CORE = (function () {
     });
     var total = num(att['전체 수'], rows.length), mark = num(getConfig(db, str(att['세트ID']))['통과기준'], 70);
     var score = scoreOf(correct, total), passed = isPass(correct, total, mark);
-    att['점수'] = String(score); att['맞은 수'] = String(correct); att['통과여부'] = passed ? '통과' : '불통과';
+    att['점수'] = String(score); att['맞은 수'] = String(correct); att['통과여부'] = passed ? '통과' : '미통과';
     put(db, '응시기록', att);
     // 이 응시가 그 영역의 가장 최근 응시인지
     var latest = T(db, '응시기록').filter(function (r) {
@@ -864,6 +893,7 @@ var CORE = (function () {
   };
 
   function handle(db, req, env) {
+    curEnv = env || {};
     try {
       var fn = actions[str(req && req.action)];
       if (!fn) throw fail('알 수 없는 요청이에요.');
@@ -879,7 +909,8 @@ var CORE = (function () {
   var WRITE_ACTIONS = ['setPw', 'changePw', 'studyDone', 'reviewDone', 'startExam', 'submitExam', 'abandonExam', 'tSaveSet', 'tSaveDeadlines', 'tJudge', 'tResetPw', 'tResetProgress'];
 
   return { HEADERS: HEADERS, ALL: ALL, WRITE_ACTIONS: WRITE_ACTIONS, handle: handle, rowToQ: rowToQ, gradeItem: gradeItem,
-    isAnswered: isAnswered, norm: norm, chosung: chosung, firstLetter: firstLetter, hintTargets: hintTargets,
+    isAnswered: isAnswered, norm: norm, chosung: chosung, firstLetter: firstLetter, hintTargets: hintTargets, hintData: hintData,
+    checkNewPw: checkNewPw, fail: fail,
     correctAnswer: correctAnswer, shuffle: shuffle, splitList: splitList, stamp: stamp };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = CORE;
@@ -895,7 +926,14 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const app = $('#app');
-const DEMO = !API_URL;
+const FIRE = !!FIREBASE_CONFIG;
+const DEMO = !API_URL && !FIRE;
+// 파이어베이스 SDK는 아래 module 스크립트가 불러와서 window.FB에 넣어 줘요
+const fbReady = FIRE ? new Promise((res, rej) => {
+  window.addEventListener('fb-ready', res, { once: true });
+  window.addEventListener('fb-fail', () => rej(new Error('파이어베이스를 불러오지 못했어요. 인터넷 연결을 확인하세요.')), { once: true });
+  setTimeout(() => rej(new Error('파이어베이스 연결이 너무 오래 걸려요. 새로고침해 보세요.')), 20000);
+}) : null;
 const S = { me: null, tpw: null, setId: null, map: null };
 
 function view(html, mode) {
@@ -987,7 +1025,9 @@ async function api(action, data, opt) {
   let res;
   if (!opt.quiet) busy(true);
   try {
-    if (DEMO) {
+    if (FIRE) {
+      res = await fireApi(action, JSON.parse(JSON.stringify(req)));
+    } else if (DEMO) {
       await sleep(80);
       res = JSON.parse(JSON.stringify(CORE.handle(demoDb(), JSON.parse(JSON.stringify(req)), { now: Date.now(), teacherPw: DEMO_TEACHER_PW })));
     } else {
@@ -995,7 +1035,9 @@ async function api(action, data, opt) {
       res = await r.json();
     }
   } catch (e) {
-    res = { ok: false, error: '인터넷 연결을 확인하고 다시 해 보세요.', network: true };
+    if (e.res) res = e.res;
+    else if (e && e.code === 'permission-denied') res = { ok: false, error: '권한이 없어요. 다시 로그인해 보세요.', auth: true };
+    else { console.error(e); res = { ok: false, error: '인터넷 연결을 확인하고 다시 해 보세요.' + (FIRE && e && e.message ? ' (' + e.message + ')' : ''), network: true }; }
   } finally {
     if (!opt.quiet) busy(false);
   }
@@ -1004,6 +1046,210 @@ async function api(action, data, opt) {
   }
   return res;
 }
+/* =========================================================
+   파이어베이스 모드 (무료 Spark 요금제: 채점은 기기에서, 기록은 Firestore에)
+   - 학생 계정: s{번호}v{버전}@{authDomain}, 비밀번호 'pass-' + 4자리
+   - 선생님 계정: teacher@{authDomain} (파이어베이스 콘솔에서 미리 만들어 둬요)
+   - 표(시트) ↔ 컬렉션: 문제→questions(세트마다 TSV 글 1개), 학생→students,
+     세트설정→sets, 마감일→deadlines, 진도→progress, 응시기록→attempts, 답안기록→answers
+   ========================================================= */
+const FIRE_DOMAIN = FIRE ? FIREBASE_CONFIG.authDomain : '';
+const fEmail = (no, ver) => `s${no}v${ver || 0}@${FIRE_DOMAIN}`;
+const fTeacherEmail = () => `teacher@${FIRE_DOMAIN}`;
+const fPw = p => 'pass-' + p;
+const FCOLL = { '세트설정': 'sets', '마감일': 'deadlines', '진도': 'progress', '응시기록': 'attempts', '답안기록': 'answers' };
+let fQCache = null;
+function fErr(msg, extra) { const e = new Error(msg); e.res = Object.assign({ ok: false, error: msg }, extra || {}); return e; }
+let fAuthP = null;
+async function fAuthReady() {
+  await fbReady;
+  if (!fAuthP) fAuthP = new Promise(r => { const off = FB.onAuthStateChanged(FB.auth, u => { off(); r(u); }); });
+  return fAuthP;
+}
+function fIsTeacher() { const u = FB.auth.currentUser; return !!u && u.email === fTeacherEmail(); }
+function fStudentNo() { const u = FB.auth.currentUser, m = u && /^s(.+)v(\d+)@/.exec(u.email || ''); return m ? m[1] : null; }
+async function fStudentDoc(no) { const s = await FB.getDoc(FB.doc(FB.db, 'students', String(no))); return s.exists() ? s.data() : null; }
+function tsvRows(tsv) {  // TSV 글 → 문제 표의 줄(머리글 순서에 맞춤)
+  const lines = String(tsv || '').replace(/^﻿/, '').split(/\r?\n/).filter(l => l.trim() !== '');
+  if (!lines.length) return [];
+  const hdr = lines[0].split('\t').map(s => s.trim());
+  return lines.slice(1).map(l => { const c = l.split('\t'); return CORE.HEADERS['문제'].map(h => { const k = hdr.indexOf(h); return k < 0 ? '' : (c[k] || ''); }); });
+}
+// 필요한 표를 Firestore에서 읽어 오기. kind: public(학생 명단만) | student(내 기록만) | teacher(전체)
+async function fTables(kind) {
+  const H = CORE.HEADERS, t = {}, jobs = [];
+  Object.keys(H).forEach(n => { t[n] = { header: H[n].slice(), rows: [], ids: [] }; });
+  jobs.push(FB.getDocs(FB.collection(FB.db, 'students')).then(s => s.forEach(d => {
+    const x = d.data(); t['학생'].rows.push([String(x.no), x.name || '', x.hasPw ? 'set' : '']); t['학생'].ids.push(d.id);
+  })));
+  if (kind !== 'public') {
+    if (!fQCache || kind === 'teacher') {
+      jobs.push(FB.getDocs(FB.collection(FB.db, 'questions')).then(s => { const rows = []; s.forEach(d => rows.push(...tsvRows(d.data().tsv))); fQCache = rows; }));
+    }
+    const own = kind === 'student' ? String(S.me.no) : null;
+    const load = (n, owned) => {
+      const c = FB.collection(FB.db, FCOLL[n]);
+      return FB.getDocs(owned && own != null ? FB.query(c, FB.where('no', '==', own)) : c).then(s => s.forEach(d => {
+        const cells = d.data().cells || [];
+        t[n].rows.push(H[n].map((_, i) => cells[i] == null ? '' : String(cells[i]))); t[n].ids.push(d.id);
+      }));
+    };
+    jobs.push(load('세트설정'), load('마감일'), load('진도', true), load('응시기록', true));
+    if (kind === 'teacher') jobs.push(load('답안기록'));
+  }
+  await Promise.all(jobs);
+  if (kind !== 'public') t['문제'].rows = fQCache || [];
+  return t;
+}
+// CORE가 쓰는 표 어댑터: 메모리에서 바꾸고, 바뀐 것을 모아 두었다가 한 번에 저장
+function fDb(t) {
+  const ops = [];
+  const idFor = (n, r) => n === '진도' ? `${r[0]}_${r[1]}_${r[2]}` : (n === '응시기록' || n === '세트설정') ? String(r[0])
+    : n === '마감일' ? `${r[0]}_${r[1]}` : FB.doc(FB.collection(FB.db, 'answers')).id;
+  return { ops, db: {
+    table: n => t[n],
+    append: (n, r) => { if (!FCOLL[n]) throw new Error(n + ' 표에는 줄을 추가할 수 없어요.'); const id = idFor(n, r); t[n].rows.push(r); t[n].ids.push(id); ops.push({ op: 'set', n, id, r }); },
+    update: (n, i, r) => { t[n].rows[i] = r; ops.push({ op: 'set', n, id: t[n].ids[i], r }); },
+    remove: (n, i) => { ops.push({ op: 'del', n, id: t[n].ids[i] }); t[n].rows.splice(i, 1); t[n].ids.splice(i, 1); }
+  } };
+}
+async function fFlush(ops) {
+  for (let k = 0; k < ops.length; k += 400) {
+    const b = FB.writeBatch(FB.db);
+    ops.slice(k, k + 400).forEach(o => {
+      if (o.n === '학생') {  // 비밀번호를 지우면 계정 버전을 올려서 학생이 새로 정하게 해요
+        const ref = FB.doc(FB.db, 'students', o.id);
+        b.update(ref, o.r[2] === '' ? { hasPw: false, pwVersion: FB.increment(1), name: o.r[1] } : { name: o.r[1] });
+        return;
+      }
+      const ref = FB.doc(FB.db, FCOLL[o.n], o.id);
+      if (o.op === 'del') b.delete(ref);
+      else { const ni = CORE.HEADERS[o.n].indexOf('번호'); b.set(ref, { no: ni >= 0 ? String(o.r[ni]) : '', cells: o.r.map(String) }); }
+    });
+    await b.commit();
+  }
+}
+// TSV 한 줄의 정답을 넣었을 때 정답 판정이 나오는지 (문제 올릴 때 점검)
+function selfCheck(q) {
+  const ans = q.type === '순서' ? CORE.splitList(q.answer, '→') : q.type === '여러답' ? CORE.hintTargets(q) : q.answer;
+  return CORE.gradeItem(q, ans);
+}
+const FIRE_ACTIONS = {
+  async login(req) {
+    const d = await fStudentDoc(req.no);
+    if (!d) throw fErr('번호나 비밀번호가 맞지 않아요.', { auth: true });
+    if (!d.hasPw) throw fErr('처음 들어왔어요. 비밀번호를 먼저 정하세요.', { auth: true, needSetup: true });
+    try { await FB.signInWithEmailAndPassword(FB.auth, fEmail(req.no, d.pwVersion), fPw(req.pw)); }
+    catch (e) { throw fErr(e.code === 'auth/too-many-requests' ? '너무 많이 틀렸어요. 잠시 뒤에 다시 해 보세요.' : '번호나 비밀번호가 맞지 않아요.', { auth: true }); }
+    return { student: { no: String(req.no), name: d.name } };
+  },
+  async setPw(req) {
+    const d = await fStudentDoc(req.no);
+    if (!d) throw fErr('번호를 찾을 수 없어요.');
+    if (d.hasPw) throw fErr('이미 비밀번호가 있어요. 잊어버렸으면 선생님께 말씀드리세요.');
+    try { CORE.checkNewPw(String(req.newPw)); } catch (e) { throw fErr(e.userMsg || e.message); }
+    const em = fEmail(req.no, d.pwVersion);
+    try { await FB.createUserWithEmailAndPassword(FB.auth, em, fPw(req.newPw)); }
+    catch (e) {
+      if (e.code !== 'auth/email-already-in-use') throw fErr('비밀번호를 정하지 못했어요. (' + e.code + ')');
+      try { await FB.signInWithEmailAndPassword(FB.auth, em, fPw(req.newPw)); }
+      catch (e2) { throw fErr('이 번호는 이미 누가 비밀번호를 정했어요. 선생님께 말씀드리세요.'); }
+    }
+    await FB.updateDoc(FB.doc(FB.db, 'students', String(req.no)), { hasPw: true });
+    return { student: { no: String(req.no), name: d.name } };
+  },
+  async changePw(req) {
+    try { CORE.checkNewPw(String(req.newPw)); } catch (e) { throw fErr(e.userMsg || e.message); }
+    const u = FB.auth.currentUser;
+    if (!u) throw fErr('다시 로그인하세요.', { auth: true });
+    if (String(req.oldPw) === String(req.newPw)) throw fErr('지금 비밀번호와 똑같아요. 다른 숫자로 정하세요.');
+    try { await FB.reauthenticateWithCredential(u, FB.EmailAuthProvider.credential(u.email, fPw(req.oldPw))); }
+    catch (e) { throw fErr('지금 비밀번호가 맞지 않아요.'); }
+    await FB.updatePassword(u, fPw(req.newPw));
+    return { done: true };
+  },
+  // 선생님 로그인. 선생님 계정이 아직 없으면 처음 입력한 비밀번호로 만들어요(첫 로그인 = 비밀번호 정하기).
+  async tLogin(req) {
+    const pw = String(req.tpw || '');
+    if (pw.length < 4) throw fErr('선생님 비밀번호는 4자 이상이어야 해요.', { auth: true });
+    try { await FB.signInWithEmailAndPassword(FB.auth, fTeacherEmail(), fPw(pw)); return {}; }
+    catch (e) {
+      if (e.code === 'auth/too-many-requests') throw fErr('너무 많이 틀렸어요. 잠시 뒤에 다시 해 보세요.', { auth: true });
+      try { await FB.createUserWithEmailAndPassword(FB.auth, fTeacherEmail(), fPw(pw)); return { created: true }; }
+      catch (e2) {
+        if (e2.code === 'auth/email-already-in-use') throw fErr('선생님 비밀번호가 맞지 않아요.', { auth: true });
+        throw fErr('선생님 로그인에 실패했어요. (' + (e2.code || e2.message) + ')', { auth: true });
+      }
+    }
+  },
+  // 문제 세트 올리기: TSV 글을 세트별로 나눠 questions/{세트ID}에 저장 (같은 세트는 덮어써요)
+  async tUploadSet(req) {
+    if (!fIsTeacher()) throw fErr('선생님 로그인이 필요해요.', { auth: true });
+    const lines = String(req.tsv || '').replace(/^﻿/, '').split(/\r?\n/).filter(l => l.trim() !== '');
+    if (lines.length < 2) throw fErr('문제 줄이 없어요.');
+    const hdr = lines[0].split('\t').map(s => s.trim());
+    const need = ['세트ID', '세트이름', '영역번호', '번호', '유형', '문제', '정답', '공개'];
+    const miss = need.filter(h => hdr.indexOf(h) < 0);
+    if (miss.length) throw fErr('머리글에 이 칸이 없어요: ' + miss.join(', '));
+    const bySet = {}, warnings = [], seen = {};
+    lines.slice(1).forEach((l, i) => {
+      const c = l.split('\t'), o = {};
+      hdr.forEach((h, k) => { o[h] = c[k] || ''; });
+      const q = CORE.rowToQ(o), id = q.set;
+      if (!id) { warnings.push(`${i + 2}행: 세트ID가 없어서 건너뛰었어요.`); return; }
+      if (!/^[^\/]+$/.test(id)) throw fErr(`${i + 2}행: 세트ID에 / 를 쓸 수 없어요.`);
+      (bySet[id] = bySet[id] || []).push(l);
+      const key = id + '|' + q.id;
+      if (seen[key]) warnings.push(`${i + 2}행: 번호 ${q.id}가 겹쳐요.`); seen[key] = 1;
+      if (q.pub && !selfCheck(q)) warnings.push(`${i + 2}행 [${q.id} ${q.type}]: 정답 칸 값으로 정답 판정이 안 나와요.`);
+    });
+    const b = FB.writeBatch(FB.db), out = [];
+    for (const id of Object.keys(bySet)) {
+      b.set(FB.doc(FB.db, 'questions', id), { tsv: [lines[0]].concat(bySet[id]).join('\n') });
+      const cfg = await FB.getDoc(FB.doc(FB.db, 'sets', id));
+      if (!cfg.exists()) b.set(FB.doc(FB.db, 'sets', id), { no: '', cells: [id, '비공개', '70', 'Y', 'Y', '30', ''] });
+      out.push({ setId: id, count: bySet[id].length, isNew: !cfg.exists() });
+    }
+    await b.commit();
+    fQCache = null;
+    return { sets: out, warnings };
+  },
+  // 학생 추가: [{no, name}] (이미 있으면 이름만 바꿔요)
+  async tAddStudents(req) {
+    if (!fIsTeacher()) throw fErr('선생님 로그인이 필요해요.', { auth: true });
+    const list = req.students || [];
+    if (!list.length) throw fErr('추가할 학생이 없어요.');
+    const have = {};
+    (await FB.getDocs(FB.collection(FB.db, 'students'))).forEach(d => { have[d.id] = true; });
+    const b = FB.writeBatch(FB.db);
+    list.forEach(s => {
+      if (!/^\d{1,3}$/.test(s.no)) throw fErr(`번호는 숫자로 적어 주세요: ${s.no}`);
+      const ref = FB.doc(FB.db, 'students', s.no);
+      if (have[s.no]) b.update(ref, { name: s.name }); else b.set(ref, { no: s.no, name: s.name, hasPw: false, pwVersion: 0 });
+    });
+    await b.commit();
+    return { added: list.length };
+  },
+  async tDeleteStudent(req) {
+    if (!fIsTeacher()) throw fErr('선생님 로그인이 필요해요.', { auth: true });
+    await FB.deleteDoc(FB.doc(FB.db, 'students', String(req.no)));
+    return { done: true };
+  }
+};
+async function fireApi(action, req) {
+  await fAuthReady();
+  if (FIRE_ACTIONS[action]) return Object.assign({ ok: true }, await FIRE_ACTIONS[action](req));
+  const teacherOk = fIsTeacher();
+  const isT = action.charAt(0) === 't' && action !== 'students';
+  let kind = action === 'students' ? 'public' : isT ? 'teacher' : 'student';
+  if (kind === 'teacher' && !teacherOk) throw fErr('선생님 로그인이 필요해요.', { auth: true });
+  if (kind === 'student' && (!S.me || fStudentNo() !== String(S.me.no))) throw fErr('다시 로그인하세요.', { auth: true });
+  const t = await fTables(kind), w = fDb(t);
+  const res = CORE.handle(w.db, req, { now: Date.now(), authNo: kind === 'student' ? String(S.me.no) : null, teacherOk });
+  if (res.ok && w.ops.length) await fFlush(w.ops);
+  return JSON.parse(JSON.stringify(res));
+}
+
 // 오류를 화면에 알려 주는 공통 실행기
 async function run(fn) {
   try { return await fn(); }
@@ -1018,8 +1264,9 @@ async function run(fn) {
 /* =========================================================
    로그인
    ========================================================= */
-function saveAuth() { if (S.me) localStorage.setItem('passapp_auth', JSON.stringify(S.me)); else localStorage.removeItem('passapp_auth'); }
-function logout() { S.me = null; S.setId = null; saveAuth(); showLogin(); }
+// 파이어베이스 모드에서는 비밀번호를 기기에 남기지 않아요 (로그인 상태는 파이어베이스가 기억해요)
+function saveAuth() { if (S.me) localStorage.setItem('passapp_auth', JSON.stringify(FIRE ? { no: S.me.no, name: S.me.name } : S.me)); else localStorage.removeItem('passapp_auth'); }
+async function logout() { S.me = null; S.setId = null; saveAuth(); if (FIRE) { try { await FB.signOut(FB.auth); } catch (e) { } } showLogin(); }
 
 async function showLogin() {
   const res = await run(() => api('students', {}, { quiet: false }));
@@ -1097,12 +1344,12 @@ function setupPw(s) {
 function changePw() {
   const title = '비밀번호 바꾸기';
   pinScreen(title, '<b>지금 비밀번호</b>를 누르세요.', p0 => {
-    if (p0 !== S.me.pw) { toast('지금 비밀번호가 맞지 않아요.'); return false; }
+    if (!FIRE && p0 !== S.me.pw) { toast('지금 비밀번호가 맞지 않아요.'); return false; }
     pinScreen(title, '<b>새 비밀번호</b> 4자리를 누르세요.', p1 => {
       pinScreen(title, '확인을 위해 <b>한 번 더</b> 누르세요.', async p2 => {
         if (p1 !== p2) { toast('두 번 누른 숫자가 달라요. 처음부터 다시 해 주세요.'); changePw(); return true; }
         try {
-          await api('changePw', { newPw: p2 });
+          await api('changePw', { newPw: p2, oldPw: p0 });
           S.me.pw = p2; saveAuth();
           await alertBox('비밀번호를 바꿨어요. <b>잊어버리지 마세요!</b>', '완료');
           showSets();
@@ -1182,9 +1429,9 @@ function dueTag(a) {
   return a.late ? `<span class="chip late">마감 지남 (${esc(fmtDate(a.deadline))})</span>` : `<span class="due">마감 ${esc(fmtDate(a.deadline))}까지</span>`;
 }
 function stateLabel(s, cfg) {
-  if (s === '시험가능') return cfg && cfg.status !== '학습+시험' ? '학습 완료' : '시험 가능';
+  const examOn = !cfg || cfg.status === '학습+시험';
+  if (s === '시험가능' || s === '학습중') return examOn ? '시험 전' : '학습';
   if (s === '재시험대기') return '재시험 대기';
-  if (s === '학습중') return '학습할 차례';
   return s;
 }
 function areaSheet(i) {
@@ -1196,16 +1443,16 @@ function areaSheet(i) {
   const examBtn = `<button class="btn block" style="background:var(--exam);border-color:var(--exam)" onclick="closeModal();examIntro('${esc(a.area)}')">${isAll ? '종합 시험 보기' : '시험 보기'}</button>`;
   if (a.state === '잠김') {
     body = isAll ? '모든 영역을 통과하면 열려요.' : '앞 영역을 먼저 통과해야 열려요.';
-  } else if (a.state === '학습중') {
-    body = '먼저 학습을 한 바퀴 끝내세요. 그래야 시험이 열려요.';
-    btns = studyBtn('학습하기');
-  } else if (a.state === '시험가능') {
-    if (examOn) { body = isAll ? `모든 영역에서 ${a.count}문제를 골라 내요. 통과 기준은 ${m.config.passMark}점이에요.` : `시험을 볼 수 있어요. 통과 기준은 ${m.config.passMark}점이에요.`; btns = examBtn + studyBtn('다시 학습하기', 'line'); }
-    else { body = '학습을 끝냈어요. 시험은 선생님이 열어 주시면 볼 수 있어요.'; btns = studyBtn('다시 학습하기', 'line'); }
+  } else if (a.state === '학습중' || a.state === '시험가능') {
+    if (examOn) {
+      body = isAll ? `모든 영역에서 ${a.count}문제를 골라 내요. 통과 기준은 ${m.config.passMark}점이에요.`
+        : `학습은 언제든 할 수 있어요. 교과서로 공부했다면 바로 시험을 봐도 돼요.<br>통과 기준은 <b>${m.config.passMark}점</b>이에요.`;
+      btns = studyBtn('학습하기 (정답 카드)', 'line') + examBtn;
+    } else { body = '지금은 학습만 할 수 있어요. 시험은 선생님이 열어 주시면 볼 수 있어요.'; btns = studyBtn('학습하기 (정답 카드)'); }
   } else if (a.state === '재시험대기') {
     body = `통과하지 못했어요. <b>틀린 ${a.wrongCount}문제</b>를 모두 다시 맞혀야 재시험이 열려요.`;
     btns = `<button class="btn warn block" onclick="closeModal();startStudy('${esc(a.area)}','review')">오답 다시 풀기</button>` +
-      `<button class="btn block" disabled>재시험 (잠김)</button>` + studyBtn('학습하기', 'line');
+      `<button class="btn block" disabled>재시험 (잠김)</button>` + studyBtn('학습하기 (정답 카드)', 'line');
   } else if (a.state === '통과') {
     body = `통과했어요! 최고 점수는 <b>${esc(a.best)}점</b>이에요.`;
     btns = isAll ? `<button class="btn block" onclick="closeModal();showComplete()">완료 화면 보기</button>` : studyBtn('다시 학습하기', 'line');
@@ -1302,10 +1549,57 @@ function answerText(q) {
 /* =========================================================
    학습모드 · 오답 다시 풀기
    ========================================================= */
+/* ----- 학습: 정답 카드 (문제를 보고 '정답 보기'를 눌러 확인) ----- */
+const C = {};
+function startCards(res) {
+  C.area = res.area; C.items = res.items; C.idx = 0; C.shown = false;
+  renderCard();
+}
+function renderCard() {
+  const q = C.items[C.idx], n = C.items.length, last = C.idx === n - 1;
+  const ctx = q.type === '고르기' ? `<div class="row mb">${q.choices.map(c => `<span class="chip st-학습중">${esc(c)}</span>`).join('')}</div>`
+    : q.type === '순서' ? `<div class="muted small mb">카드: ${q.choices.map(esc).join(' · ')}</div>`
+    : q.type === '여러답' && q.labels.length ? `<div class="muted small mb">칸: ${q.labels.map(esc).join(' · ')}</div>` : '';
+  const ans = q.type === '서술'
+    ? `<div class="ttl">모범 답안</div>${esc(q.answer)}<div class="small mt">핵심 낱말: <b>${CORE.hintTargets(q).map(esc).join(', ')}</b></div>`
+    : `<div class="ttl">정답</div><div style="font-size:26px;font-weight:800">${esc(answerText(q))}</div>${q.type === '단답' && q.accept ? `<div class="small muted">이렇게 써도 돼요: ${esc(q.accept.split('|').join(', '))}</div>` : ''}`;
+  view(topbar(`${esc(q.badge || '')} ${esc(C.area.name)}`, `<button onclick="showMap()">그만하기</button>`,
+    `<span class="modebadge">학습</span><span class="tag">${C.idx + 1} / ${n}</span>`) +
+    `<div class="wrap"><div class="card">
+      ${qHeader(q, `<span class="qnum">${esc(q.id)}</span>`)}
+      <div class="qtext">${esc(q.text)}</div>${ctx}
+      <div id="cardAns">${C.shown ? `<div class="fb ok">${ans}${q.explain ? `<div class="mt">${esc(q.explain)}</div>` : ''}</div>`
+        : '<button class="btn big block" onclick="C.shown=true;renderCard()">정답 보기</button>'}</div>
+      <div class="actions">
+        <button class="btn gray" onclick="cardGo(-1)" ${C.idx === 0 ? 'disabled' : ''}>◀ 이전</button>
+        <button class="btn grow ${C.shown ? '' : 'line'}" onclick="${last ? 'finishCards()' : 'cardGo(1)'}">${last ? '다 봤어요' : '다음 ▶'}</button>
+      </div></div></div>`, 'study');
+}
+function cardGo(d) { C.idx = Math.max(0, Math.min(C.items.length - 1, C.idx + d)); C.shown = false; renderCard(); }
+function finishCards() {
+  const examOn = S.map && S.map.config.status === '학습+시험';
+  const a = S.map && S.map.areas.filter(x => x.area === C.area.area)[0];
+  const canExam = examOn && a && (a.state === '학습중' || a.state === '시험가능');
+  view(topbar(`${esc(C.area.badge || '')} ${esc(C.area.name)}`, '', '<span class="modebadge">학습</span>') +
+    `<div class="wrap"><div class="card center mt2">
+      <h1 style="color:var(--study)">학습을 다 했어요!</h1>
+      <p class="mt">${canExam ? '준비가 되었으면 시험을 보세요.' : a && a.state === '재시험대기' ? '오답 다시 풀기를 끝내야 재시험이 열려요.' : ''}</p>
+      <div class="row center mt2">
+        <button class="btn big line" onclick="C.idx=0;C.shown=false;renderCard()">처음부터 다시</button>
+        ${canExam ? `<button class="btn big" style="background:var(--exam);border-color:var(--exam)" onclick="examIntro('${esc(C.area.area)}')">시험 보기</button>` : ''}
+        <button class="btn big line" onclick="showMap()">지도로</button></div>
+    </div></div>`, 'study');
+}
+
+/* ----- 오답 다시 풀기: 직접 써서 맞혀야 넘어가요 ----- */
 const P = {};
 async function startStudy(area, mode) {
   const res = await run(() => api(mode === 'review' ? 'review' : 'study', { setId: S.setId, area }));
   if (!res) return;
+  if (mode !== 'review') {
+    if (!res.items.length) { await alertBox('볼 문제가 없어요.'); return showMap(); }
+    return startCards(res);
+  }
   if (!res.items.length) { await alertBox('풀 문제가 없어요.'); return showMap(); }
   P.mode = mode; P.area = res.area; P.first = res.items.length;
   P.queue = res.items.map(q => {
@@ -1321,17 +1615,18 @@ function nextStudy() {
   P.cur = { q: P.queue.shift(), ans: null, hint: 0, revealed: false, wrong: false, solved: false };
   renderStudy();
 }
+// 힌트 문장 목록 [힌트1 초성, 힌트2 첫 글자]. 시험 문제는 q.hints(정답 없이 힌트만), 학습 문제는 정답에서 만들어요.
 function hintList(q) {
-  const tg = CORE.hintTargets(q);
   if (q.type === 'OX') return [];
-  if (q.type === '순서') return [`첫 번째 카드는 <b>${esc(tg[0])}</b>이에요.`, `<b>${esc(tg[0])} → ${esc(tg[1] || '')}</b> 순서로 시작해요.`];
+  const h = q.hints || CORE.hintData(q);
+  if (q.type === '순서') return h.order.length ? [`첫 번째 카드는 <b>${esc(h.order[0])}</b>이에요.`, `<b>${esc(h.order[0])} → ${esc(h.order[1] || '')}</b> 순서로 시작해요.`] : [];
   const lab = (i) => q.type === '여러답' ? `${esc(q.labels[i] || (i + 1) + '번째')}: ` : '';
   if (q.type === '서술') {
-    return [`핵심 낱말 초성: <b>${tg.map(w => esc(CORE.chosung(w))).join(', ')}</b><br><span class="small">이 중 ${q.need || tg.length}개 이상 넣어서 쓰세요.</span>`,
-      `핵심 낱말 첫 글자: <b>${tg.map(w => esc(CORE.firstLetter(w))).join(', ')}</b>`];
+    return [`핵심 낱말 초성: <b>${h.cho.map(esc).join(', ')}</b><br><span class="small">이 중 ${h.need}개 이상 넣어서 쓰세요.</span>`,
+      `핵심 낱말 첫 글자: <b>${h.first.map(esc).join(', ')}</b>`];
   }
-  return [`초성: ${tg.map((w, i) => lab(i) + '<b>' + esc(CORE.chosung(w)) + '</b>').join(' · ')}`,
-    `첫 글자: ${tg.map((w, i) => lab(i) + '<b>' + esc(CORE.firstLetter(w)) + '</b>').join(' · ')}`];
+  return [`초성: ${h.cho.map((w, i) => lab(i) + '<b>' + esc(w) + '</b>').join(' · ')}`,
+    `첫 글자: ${h.first.map((w, i) => lab(i) + '<b>' + esc(w) + '</b>').join(' · ')}`];
 }
 function renderStudy() {
   const c = P.cur, q = c.q, review = P.mode === 'review';
@@ -1427,7 +1722,7 @@ async function examIntro(area) {
       <h1 style="color:var(--exam)">${area === CORE.ALL ? '종합 시험' : '시험'} 안내</h1>
       <ul class="rules mt">
         <li>문제 <b>${a.count}개</b>, <b>${S.map.config.passMark}점 이상</b>이면 통과예요.</li>
-        <li>힌트와 해설은 없어요.</li>
+        <li>답은 직접 써요. 막히면 <b>힌트</b>(초성, 첫 글자)를 볼 수 있어요.</li>
         <li>모든 문제를 풀어야 제출할 수 있어요.</li>
         <li>다른 탭이나 앱으로 나가면 <b>기록</b>돼요.</li>
         <li>새로고침하면 시험이 <b>무효</b>가 되고 처음부터 다시 봐야 해요.</li>
@@ -1444,7 +1739,7 @@ async function examStart(area) {
   const res = await run(() => api('startExam', { setId: S.setId, area, code }));
   if (!res) return;
   E = { attemptId: res.attemptId, area: res.area, items: res.items, passMark: res.passMark, answers: {}, idx: 0,
-    tab: 0, fast: 0, fastSet: {}, shownAt: 0, lastChange: 0, changed: false, active: true };
+    tab: 0, fast: 0, fastSet: {}, shownAt: 0, lastChange: 0, changed: false, active: true, hint: {} };
   saveActiveExam();
   window.addEventListener('beforeunload', beforeUnload);
   renderExam();
@@ -1474,9 +1769,10 @@ function renderExam() {
     `<div class="wrap">
       <div class="navgrid" id="navgrid"></div>
       <div class="card"><div class="qhead"><span class="qnum" id="qpos"></span></div>
-        <div class="qtext" id="qtext"></div><div id="ansBox"></div></div>
+        <div class="qtext" id="qtext"></div><div id="ansBox"></div><div id="hintBox"></div></div>
       <div class="actions">
         <button class="btn gray" id="prevBtn" onclick="examGo(-1)">◀ 이전</button>
+        <button class="btn line" id="examHintBtn" onclick="examHint()">힌트</button>
         <button class="btn line grow" id="nextBtn" onclick="examGo(1)">다음 ▶</button>
         <button class="btn" id="submitBtn" onclick="examSubmit()">제출하기</button>
       </div></div>`, 'exam');
@@ -1504,11 +1800,24 @@ function showItem(i) {
   }, { onEnter: () => { if (i < E.items.length - 1) examGo(1); } });
   $('#prevBtn').disabled = i === 0;
   $('#nextBtn').disabled = i === E.items.length - 1;
+  drawExamHint();
   drawNav();
   window.scrollTo(0, 0);
   if (q.type === '단답' || q.type === '여러답') setTimeout(() => ui.focus(), 60);
 }
 function examGo(d) { const n = E.idx + d; if (n >= 0 && n < E.items.length) showItem(n); }
+// 시험 힌트: 힌트1 초성 → 힌트2 첫 글자 (정답 보기는 없어요)
+function drawExamHint() {
+  const q = E.items[E.idx], hl = hintList(q), lv = E.hint[q.id] || 0, b = $('#examHintBtn');
+  $('#hintBox').innerHTML = lv ? `<div class="fb hint"><div class="ttl">힌트 ${lv}</div>${hl[lv - 1]}</div>` : '';
+  b.classList.toggle('hidden', !hl.length || lv >= hl.length);
+  b.textContent = `힌트 ${lv + 1}`;
+}
+function examHint() {
+  const q = E.items[E.idx], hl = hintList(q);
+  E.hint[q.id] = Math.min(hl.length, (E.hint[q.id] || 0) + 1);
+  drawExamHint();
+}
 async function examSubmit() {
   noteFast(); E.changed = false;
   const blank = E.items.map((q, i) => CORE.isAnswered(q, E.answers[q.id]) ? 0 : i + 1).filter(Boolean);
@@ -1518,7 +1827,8 @@ async function examSubmit() {
     return;
   }
   if (!await confirmBox('제출할까요? 제출하면 답을 고칠 수 없어요.', '제출하기', '다시 보기')) return;
-  const res = await run(() => api('submitExam', { attemptId: E.attemptId, answers: E.answers, tabLeaves: E.tab, fastCount: E.fast }));
+  const hintCount = Object.keys(E.hint).filter(k => E.hint[k] > 0).length;
+  const res = await run(() => api('submitExam', { attemptId: E.attemptId, answers: E.answers, tabLeaves: E.tab, fastCount: E.fast, hintCount }));
   if (!res) return;
   endExam();
   showResult(res);
@@ -1531,7 +1841,7 @@ function showResult(r) {
     `<div class="wrap"><div class="card center mt2">
       ${r.passed ? `<div class="stamp" style="font-size:90px">${esc(E.area.badge || '🏅')}</div>` : ''}
       <div class="result-score">${r.score}점</div>
-      <div class="result-verdict ${r.passed ? 'ok' : 'bad'}">${r.passed ? '통과' : '불통과'}</div>
+      <div class="result-verdict ${r.passed ? 'ok' : 'bad'}">${r.passed ? '통과' : '미통과'}</div>
       <p class="muted">${r.total}문제 중 ${r.correct}문제 맞음 · 통과 기준 ${r.passMark}점</p>
       ${wrongPos.length ? `<div class="mt">틀린 문제 번호</div><div class="wrongnums">${wrongPos.map(n => `<span>${n}번</span>`).join('')}</div>` : ''}
       ${r.passed ? '' : '<p class="mt2"><b>틀린 문제를 모두 다시 맞혀야</b> 재시험을 볼 수 있어요.</p>'}
@@ -1560,10 +1870,19 @@ async function teacherLogin() {
   const pw = await inputBox('선생님 로그인', '교사 비밀번호를 입력하세요.', { type: 'password' });
   if (pw == null) { if (!S.me) showLogin(); return; }
   S.tpw = pw;
-  try { await api('tLogin'); sessionStorage.setItem('passapp_tpw', pw); showTeacher(); }
+  try {
+    const r = await api('tLogin');
+    if (!FIRE) sessionStorage.setItem('passapp_tpw', pw); else S.tpw = 'firebase';
+    if (r.created) await alertBox('선생님 계정을 처음 만들었어요.<br>방금 입력한 비밀번호가 앞으로 선생님 비밀번호예요.', '완료');
+    showTeacher();
+  }
   catch (e) { S.tpw = null; await alertBox(esc((e.res && e.res.error) || e.message)); if (!S.me) showLogin(); }
 }
-function teacherLogout() { S.tpw = null; sessionStorage.removeItem('passapp_tpw'); history.replaceState(null, '', location.pathname); boot(); }
+async function teacherLogout() {
+  S.tpw = null; sessionStorage.removeItem('passapp_tpw');
+  if (FIRE) { try { await FB.signOut(FB.auth); } catch (e) { } }
+  history.replaceState(null, '', location.pathname); boot();
+}
 async function showTeacher(tab) {
   if (tab) TT.tab = tab;
   const res = await run(() => api('tSets'));
@@ -1582,7 +1901,11 @@ function setSelect(onchange) {
 }
 // 세트 관리
 function tSets() {
-  $('#tbody').innerHTML = TT.sets.length ? TT.sets.map((s, i) => `<div class="card mb">
+  $('#tbody').innerHTML = (FIRE ? `<div class="card mb"><h3>문제 세트 올리기</h3>
+      <div class="muted small mt">문제은행 TSV 파일을 고르세요. 같은 세트ID가 있으면 문제를 새것으로 바꿔요(학생 기록은 그대로). 새 세트는 <b>비공개</b>로 시작해요.</div>
+      <div class="row mt"><input type="file" id="tsvFile" accept=".tsv,.txt,text/tab-separated-values,text/plain" style="font-size:17px">
+      <button class="btn" onclick="tUploadSet()">올리기</button></div></div>` : '') +
+  (TT.sets.length ? TT.sets.map((s, i) => `<div class="card mb">
     <div class="row" style="justify-content:space-between"><h3>${esc(s.name)}</h3><span class="muted small">${esc(s.setId)} · 영역 ${s.areaCount}개 · 채점 단위 ${s.itemCount}개${s.saved ? '' : ' · <b style="color:var(--bad)">아직 저장 안 됨(비공개)</b>'}</span></div>
     <div class="setgrid">
       <div class="field"><label>상태</label><select id="s${i}status">${['비공개', '학습만', '학습+시험'].map(v => `<option ${v === s.status ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
@@ -1595,7 +1918,17 @@ function tSets() {
     <div class="row mt" style="justify-content:space-between">
       <span class="small muted">마감일 ${Object.keys(s.deadlines || {}).length}개 정해짐</span>
       <div class="row"><button class="btn line" onclick="tDeadlines(${i})">영역별 마감일</button><button class="btn" onclick="tSaveSet(${i})">저장</button></div></div></div>`).join('')
-    : '<p class="muted">문제 시트에 공개(Y) 문제가 없어요.</p>';
+    : `<p class="muted">${FIRE ? '아직 올린 문제 세트가 없어요. 위에서 TSV 파일을 올리세요.' : '문제 시트에 공개(Y) 문제가 없어요.'}</p>`);
+}
+async function tUploadSet() {
+  const f = $('#tsvFile').files[0];
+  if (!f) return alertBox('TSV 파일을 먼저 고르세요.');
+  const tsv = await f.text();
+  const res = await run(() => api('tUploadSet', { tsv }));
+  if (!res) return;
+  await alertBox(`${res.sets.map(s => `<b>${esc(s.setId)}</b>: 문제 ${s.count}줄${s.isNew ? ' (새 세트, 비공개)' : ' (바꿈)'}`).join('<br>')}
+    ${res.warnings.length ? `<div class="fb bad mt small"><b>확인할 것 ${res.warnings.length}개</b><br>${res.warnings.slice(0, 20).map(esc).join('<br>')}</div>` : ''}`, '올렸어요');
+  showTeacher('sets');
 }
 async function tSaveSet(i) {
   const s = TT.sets[i], g = k => $('#s' + i + k).value;
@@ -1666,9 +1999,9 @@ async function tCell(no, area) {
   const fmt = s => s === '' ? '-' : (Math.floor(s / 60) ? Math.floor(s / 60) + '분 ' : '') + (s % 60) + '초';
   openModal(`<h3>${esc(st.no)}번 ${esc(st.name)} · ${esc(a.badge)} ${esc(a.name)}</h3>
     ${res.attempts.some(t => t.flag) ? '<div class="small mb" style="color:#a35a00">⚠ 표시: 탭 이탈, 새로고침 무효, 또는 빠른 답이 30% 이상인 응시예요.</div>' : ''}
-    ${res.attempts.length ? `<div style="overflow:auto"><table class="t"><tr><th>시각</th><th>점수</th><th>맞은 수</th><th>결과</th><th>탭이탈</th><th>빠른답</th><th>소요 시간</th></tr>
+    ${res.attempts.length ? `<div style="overflow:auto"><table class="t"><tr><th>시각</th><th>점수</th><th>맞은 수</th><th>결과</th><th>탭이탈</th><th>빠른답</th><th>힌트</th><th>소요 시간</th></tr>
     ${res.attempts.map(t => `<tr class="${t.flag ? 'flagrow' : ''}"><td>${t.flag ? '⚠ ' : ''}${esc(t.time)}</td><td>${esc(t.score)}</td><td>${esc(t.correct)}/${esc(t.total)}</td><td>${esc(t.result)}</td>
-      <td>${esc(t.tab)}</td><td>${esc(t.fast)}</td><td>${fmt(t.secs === '' ? '' : Number(t.secs))}</td></tr>`).join('')}</table></div>` : '<p class="muted">응시 기록이 없어요.</p>'}
+      <td>${esc(t.tab)}</td><td>${esc(t.fast)}</td><td>${esc(t.hint || '0')}</td><td>${fmt(t.secs === '' ? '' : Number(t.secs))}</td></tr>`).join('')}</table></div>` : '<p class="muted">응시 기록이 없어요.</p>'}
     <div class="actions"><button class="btn block" onclick="closeModal()">닫기</button></div>`, 'wide');
 }
 function tCopyFails() {
@@ -1716,14 +2049,35 @@ async function tStudents() {
   const res = await run(() => api('tStudents'));
   if (!res) return;
   TT.students = res.students;
-  $('#tbody').innerHTML = `<div class="muted small mb">학생 명단은 구글 시트의 '학생' 시트에서 직접 고치세요.
-    비밀번호 칸을 비워 두면 학생이 처음 들어올 때 스스로 정해요.</div>
-    <table class="t"><tr><th>번호</th><th>이름</th><th>비밀번호</th><th>진도</th></tr>
+  $('#tbody').innerHTML = (FIRE ? `<div class="card mb"><h3>학생 추가</h3>
+      <div class="muted small mt">한 줄에 한 명씩 <b>번호 이름</b>으로 적어요. (예: <code>1 김하늘</code>) 이미 있는 번호는 이름만 바뀌어요.</div>
+      <textarea id="addStu" class="inp mt" style="min-height:140px" placeholder="1 김하늘&#10;2 이바다"></textarea>
+      <div class="row end mt"><button class="btn" onclick="tAddStudents()">추가</button></div></div>`
+    : `<div class="muted small mb">학생 명단은 구글 시트의 '학생' 시트에서 직접 고치세요.</div>`) +
+    `<div class="muted small mb">비밀번호를 정하지 않은 학생은 처음 들어올 때 스스로 정해요.</div>
+    <table class="t"><tr><th>번호</th><th>이름</th><th>비밀번호</th><th>진도</th>${FIRE ? '<th></th>' : ''}</tr>
     ${res.students.map((s, i) => `<tr><td>${esc(s.no)}</td><td>${esc(s.name)}</td>
       <td><div class="row center"><span class="small" style="min-width:90px">${s.setup ? '<b style="color:var(--warn)">아직 안 정함</b>' : '정해짐'}</span>
-        <button class="btn small line" onclick="tResetPw(${i})">바꾸기</button>
+        ${FIRE ? '' : `<button class="btn small line" onclick="tResetPw(${i})">바꾸기</button>`}
         ${s.setup ? '' : `<button class="btn small gray" onclick="tClearPw(${i})">학생이 새로 정하게</button>`}</div></td>
-      <td><button class="btn small warn" onclick="tResetProg(${i})">진도 초기화</button></td></tr>`).join('')}</table>`;
+      <td><button class="btn small warn" onclick="tResetProg(${i})">진도 초기화</button></td>
+      ${FIRE ? `<td><button class="btn small gray" onclick="tDelStudent(${i})">삭제</button></td>` : ''}</tr>`).join('')}</table>`;
+}
+async function tAddStudents() {
+  const students = $('#addStu').value.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(l => {
+    const m = /^(\d+)[\s,.\t번]+(.+)$/.exec(l);
+    return m ? { no: m[1], name: m[2].trim() } : { no: l, name: '' };
+  });
+  const bad = students.filter(s => !s.name);
+  if (bad.length) return alertBox(`이 줄은 <b>번호 이름</b> 모양이 아니에요:<br>${bad.map(s => esc(s.no)).join('<br>')}`);
+  const res = await run(() => api('tAddStudents', { students }));
+  if (res) { toast(`${res.added}명을 추가했어요.`); tStudents(); }
+}
+async function tDelStudent(i) {
+  const s = TT.students[i];
+  if (!await confirmBox(`<b>${esc(s.no)}번 ${esc(s.name)}</b>을(를) 명단에서 지울까요?<br>시험 기록은 남아요.`, '지우기', '취소')) return;
+  const res = await run(() => api('tDeleteStudent', { no: s.no }));
+  if (res) { toast('지웠어요.'); tStudents(); }
 }
 async function tResetPw(i) {
   const s = TT.students[i];
@@ -1782,6 +2136,24 @@ async function boot() {
   }
   demoBar();
   const params = new URLSearchParams(location.search);
+  if (FIRE) {
+    busy(true);
+    try { await fAuthReady(); }
+    catch (e) { busy(false); view(`<div class="wrap"><div class="card mt2 center"><h2>연결하지 못했어요</h2><p class="mt">${esc(e.message)}</p></div></div>`); return; }
+    busy(false);
+    if (params.has('teacher')) {
+      if (fIsTeacher()) { S.tpw = 'firebase'; return showTeacher(); }
+      return teacherLogin();
+    }
+    const no = fStudentNo();
+    if (no) {
+      const d = await fStudentDoc(no).catch(() => null);
+      if (d && d.hasPw && FB.auth.currentUser.email === fEmail(no, d.pwVersion)) { S.me = { no, name: d.name }; saveAuth(); return afterLogin(); }
+    }
+    if (FB.auth.currentUser && !fIsTeacher()) { try { await FB.signOut(FB.auth); } catch (e) { } }
+    S.me = null; saveAuth();
+    return showLogin();
+  }
   const tpw = sessionStorage.getItem('passapp_tpw');
   if (params.has('teacher')) {
     if (tpw) { S.tpw = tpw; return showTeacher(); }
