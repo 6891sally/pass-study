@@ -94,6 +94,14 @@ button,input,textarea,select{ font:inherit; color:inherit; }
 .area .nm{ font-weight:800; font-size:19px; line-height:1.35; }
 .area.locked{ background:#f1f2f4; cursor:pointer; }
 .area.locked .nm{ color:#9aa0a7; }
+.closedcard{ border-style:dashed; }
+.ocList{ display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:8px; max-height:55vh; overflow:auto; }
+.ocBtn{ display:flex; align-items:center; gap:10px; min-height:56px; padding:8px 12px; border:2px solid var(--line); border-radius:14px;
+  background:#f1f2f4; font-size:17px; text-align:left; cursor:pointer; color:#7a8087; }
+.ocBtn.on{ background:#fff; border-color:var(--ok); color:inherit; }
+.ocBtn .ocNo{ font-family:'Jua'; font-size:20px; min-width:28px; }
+.ocBtn .ocBd{ font-size:24px; }
+.ocBtn .ocNm{ flex:1; }
 .chip{ display:inline-block; border-radius:999px; padding:2px 12px; font-size:16px; font-weight:800; align-self:flex-start; }
 .st-잠김{ background:#e5e7ea; color:#7a8087; }
 .st-학습중{ background:var(--study-soft); color:var(--study); }
@@ -251,7 +259,7 @@ var CORE = (function () {
     '응시기록': ['응시ID', '시각', '번호', '세트ID', '영역번호', '점수', '맞은 수', '전체 수', '통과여부', '탭이탈횟수', '빠른답횟수', '소요초', '출제문항', '힌트사용'],
     '답안기록': ['응시ID', '번호', '문제번호', '유형', '학생답', '자동판정', '교사판정', '최종판정'],
     '진도': ['번호', '세트ID', '영역번호', '상태', '응시횟수', '최고점', '마지막점수', '오답목록'],
-    '마감일': ['세트ID', '영역번호', '마감일']
+    '마감일': ['세트ID', '영역번호', '마감일', '닫힘']
   };
   var DEFAULT_CONFIG = { '상태': '비공개', '통과기준': '70', '영역순서잠금': 'Y', '종합시험사용': 'Y', '종합시험문항수': '30', '시험코드': '' };
   var ALL = 'ALL';
@@ -470,6 +478,18 @@ var CORE = (function () {
     });
     return m;
   }
+  // 선생님이 닫아 둔 영역: { 영역번호: true }
+  function closedOf(db, setId) {
+    var m = {};
+    T(db, '마감일').forEach(function (r) {
+      if (str(r['세트ID']) === setId && str(r['닫힘']) === 'Y') m[str(r['영역번호'])] = true;
+    });
+    return m;
+  }
+  function openAreasOf(db, setId) {
+    var closed = closedOf(db, setId);
+    return areasOf(questions(db, setId)).filter(function (a) { return !closed[a.area]; });
+  }
   function today(env) { return stamp(env.now).slice(0, 10); }
   // 의심스러운 응시: 탭 이탈이 있거나, 새로고침으로 무효가 되었거나, 빠른 답이 30% 이상
   function suspicious(r) {
@@ -482,7 +502,11 @@ var CORE = (function () {
   /* ---------- 영역 상태 계산 ---------- */
   function mapInfo(db, no, setId, day) {
     var cfg = getConfig(db, setId), cv = cfgView(cfg);
-    var qs = questions(db, setId), areas = areasOf(qs), prog = progRows(db, no, setId);
+    // 닫힌 영역은 학생에게 없는 것처럼 다뤄요 (지도·통과 수·종합 시험 문제에서 빠져요)
+    var closed = closedOf(db, setId);
+    var qs = questions(db, setId).filter(function (q) { return !closed[q.area]; });
+    var areas = areasOf(qs), prog = progRows(db, no, setId);
+    var closedCount = Object.keys(closed).filter(function (k) { return k !== ALL; }).length;
     var dl = deadlinesOf(db, setId);
     var due = function (o, stored) {  // 마감일과 마감 지남 표시
       o.deadline = dl[o.area] || '';
@@ -513,11 +537,13 @@ var CORE = (function () {
       due(all, allP ? str(allP['상태']) : '');
     }
     return { cfg: cfg, cv: cv, qs: qs, areas: list, all: all, passed: passed, prog: prog, examOn: examOn,
-      setName: qs.length ? qs[0].setName : setId };
+      closed: closed, closedCount: closedCount, setName: qs.length ? qs[0].setName : setId };
   }
   function findArea(info, area) {
     if (area === ALL) return info.all;
-    return info.areas.filter(function (a) { return a.area === area; })[0] || null;
+    var a = info.areas.filter(function (x) { return x.area === area; })[0] || null;
+    if (!a && info.closed && info.closed[area]) throw fail('선생님이 아직 열지 않은 영역이에요.');
+    return a;
   }
   function visibleSet(db, setId) {
     var c = getConfig(db, setId);
@@ -637,7 +663,7 @@ var CORE = (function () {
     var me = student(db, req), setId = str(req.setId);
     visibleSet(db, setId);
     var info = mapInfo(db, me.no, setId, today(env));
-    return { setId: setId, setName: info.setName, config: info.cv, areas: info.areas, all: info.all, passed: info.passed, today: today(env) };
+    return { setId: setId, setName: info.setName, config: info.cv, areas: info.areas, all: info.all, passed: info.passed, closedCount: info.closedCount, today: today(env) };
   };
 
   actions.study = function (db, req) {
@@ -759,22 +785,30 @@ var CORE = (function () {
       var c = getConfig(db, id), sq = qs.filter(function (q) { return q.set === id; });
       return { setId: id, name: sq.length ? sq[0].setName : '(문제 없음)', areaCount: areasOf(sq).length, itemCount: sq.length,
         saved: !!c._row, status: c['상태'], passMark: c['통과기준'], orderLock: c['영역순서잠금'], allOn: c['종합시험사용'],
-        allCount: c['종합시험문항수'], code: c['시험코드'], deadlines: deadlinesOf(db, id), areas: areasOf(sq) };
+        allCount: c['종합시험문항수'], code: c['시험코드'], deadlines: deadlinesOf(db, id), closed: closedOf(db, id), areas: areasOf(sq) };
     }) };
   };
 
-  // 영역별 마감일 저장: deadlines = { 영역번호: 'YYYY-MM-DD' 또는 '' }
+  // 영역별 마감일과 열림/닫힘 저장
+  //   deadlines = { 영역번호: 'YYYY-MM-DD' 또는 '' },  closed = { 영역번호: true(닫기) / false(열기) }
   actions.tSaveDeadlines = function (db, req, env) {
     teacher(env, req);
-    var setId = str(req.setId), d = req.deadlines || {};
+    var setId = str(req.setId), d = req.deadlines || {}, c = req.closed || {};
     if (!setId) throw fail('세트ID가 없어요.');
     var rows = T(db, '마감일').filter(function (r) { return str(r['세트ID']) === setId; });
-    Object.keys(d).forEach(function (area) {
-      var raw = str(d[area]), v = raw ? normDate(raw) : '';
-      if (raw && !v) throw fail('날짜 형식이 올바르지 않아요: ' + raw);
+    var keys = Object.keys(d);
+    Object.keys(c).forEach(function (k) { if (keys.indexOf(k) < 0) keys.push(k); });
+    keys.forEach(function (area) {
       var row = rows.filter(function (r) { return str(r['영역번호']) === area; })[0];
-      if (row) { if (str(row['마감일']) !== v) { row['마감일'] = v; put(db, '마감일', row); } }
-      else if (v) add(db, '마감일', { '세트ID': setId, '영역번호': area, '마감일': v });
+      var v = row ? normDate(row['마감일']) : '';
+      if (area in d) {
+        var raw = str(d[area]); v = raw ? normDate(raw) : '';
+        if (raw && !v) throw fail('날짜 형식이 올바르지 않아요: ' + raw);
+      }
+      var shut = area in c ? (c[area] ? 'Y' : '') : (row ? str(row['닫힘']) : '');
+      if (row) {
+        if (str(row['마감일']) !== v || str(row['닫힘']) !== shut) { row['마감일'] = v; row['닫힘'] = shut; put(db, '마감일', row); }
+      } else if (v || shut) add(db, '마감일', { '세트ID': setId, '영역번호': area, '마감일': v, '닫힘': shut });
     });
     return { saved: true };
   };
@@ -798,7 +832,7 @@ var CORE = (function () {
   actions.tBoard = function (db, req, env) {
     teacher(env, req);
     var setId = str(req.setId), studs = actions.students(db).students, board = [];
-    var cv = cfgView(getConfig(db, setId)), areas = areasOf(questions(db, setId)), day = today(env);
+    var cv = cfgView(getConfig(db, setId)), areas = openAreasOf(db, setId), day = today(env);
     // 학생별 꼼수 기록 모으기
     var warn = {};
     T(db, '응시기록').forEach(function (r) {
@@ -819,7 +853,7 @@ var CORE = (function () {
         late: late, warn: { tab: w.tab, fast: w.fast, voided: w.voided, flagged: Object.keys(w.flagged).length } });
     });
     return { setId: setId, areas: areas, allOn: cv.allOn && cv.status === '학습+시험', board: board,
-      deadlines: deadlinesOf(db, setId), today: day };
+      deadlines: deadlinesOf(db, setId), closed: closedOf(db, setId), today: day };
   };
 
   actions.tAttempts = function (db, req, env) {
@@ -1020,8 +1054,14 @@ function demoDb() {
   if (!demoData) {
     try { demoData = JSON.parse(localStorage.getItem(DEMO_KEY)); } catch (e) { demoData = null; }
     if (!demoData || !demoData['문제']) { demoData = demoSeed(); localStorage.setItem(DEMO_KEY, JSON.stringify(demoData)); }
-    // 새 기능으로 생긴 표(예: 마감일)가 없으면 만들어요
-    Object.keys(CORE.HEADERS).forEach(n => { if (!demoData[n]) demoData[n] = { header: CORE.HEADERS[n].slice(), rows: [] }; });
+    // 새 기능으로 생긴 표(예: 마감일)나 칸(예: 닫힘)이 없으면 만들어요
+    Object.keys(CORE.HEADERS).forEach(n => {
+      if (!demoData[n]) demoData[n] = { header: CORE.HEADERS[n].slice(), rows: [] };
+      else CORE.HEADERS[n].forEach(h => { if (demoData[n].header.indexOf(h) < 0) demoData[n].header.push(h); });
+    });
+    // 문제는 늘 이 파일에 든 최신 문제로 바꿔요 (학생 기록은 그대로)
+    demoData['문제'] = demoSeed()['문제'];
+    localStorage.setItem(DEMO_KEY, JSON.stringify(demoData));
   }
   const save = () => localStorage.setItem(DEMO_KEY, JSON.stringify(demoData));
   return {
@@ -1428,7 +1468,9 @@ async function showMap() {
       <span class="muted small">통과 기준 ${cfg.passMark}점${cfg.orderLock ? ' · 순서대로 열려요' : ''}</span></div>
       <div class="pbar"><div style="width:${total ? res.passed / total * 100 : 0}%"></div></div></div>
     ${cfg.status === '학습만' ? '<div class="fb info mt">지금은 <b>학습만</b> 할 수 있어요. 시험은 선생님이 열어 주시면 볼 수 있어요.</div>' : ''}
-    <div class="areas">${res.areas.map(card).join('')}</div>
+    <div class="areas">${res.areas.map(card).join('')}${res.closedCount ? `<div class="area locked closedcard" style="cursor:default">
+      <div class="row" style="justify-content:space-between;width:100%"><span class="no">🔒</span><span class="chip st-잠김">준비 중</span></div>
+      <div class="badge">🎁</div><div class="nm">다음 스테이지 ${res.closedCount}개</div><div class="due">선생님이 열어 주시면 나타나요</div></div>` : ''}</div>
     ${all ? `<button class="card area allcard ${all.state === '통과' ? 'passed' : ''} ${all.state === '잠김' ? 'locked' : ''}" style="width:100%" onclick="areaSheet(-1)">
       <div class="badge">${all.state === '통과' ? '🏆' : '🏆'}</div>
       <div style="flex:1"><h3>종합 시험</h3><div class="muted small">모든 영역에서 ${all.count}문제를 골고루 내요.</div></div>
@@ -1954,8 +1996,8 @@ function tSets() {
       <div class="field"><label>시험 코드(비우면 없음)</label><input id="s${i}code" value="${esc(s.code)}" autocomplete="off"></div>
     </div>
     <div class="row mt" style="justify-content:space-between">
-      <span class="small muted">마감일 ${Object.keys(s.deadlines || {}).length}개 정해짐</span>
-      <div class="row"><button class="btn line" onclick="tDeadlines(${i})">영역별 마감일</button><button class="btn" onclick="tSaveSet(${i})">저장</button></div></div></div>`).join('')
+      <span class="small muted">열린 스테이지 <b>${s.areas.filter(a => !(s.closed || {})[a.area]).length}</b> / ${s.areas.length} · 마감일 ${Object.keys(s.deadlines || {}).length}개 정해짐</span>
+      <div class="row"><button class="btn line" onclick="tOpenClose(${i})">스테이지 열기/닫기</button><button class="btn line" onclick="tDeadlines(${i})">영역별 마감일</button><button class="btn" onclick="tSaveSet(${i})">저장</button></div></div></div>`).join('')
     : `<p class="muted">${FIRE ? '아직 올린 문제 세트가 없어요. 위에서 TSV 파일을 올리세요.' : '문제 시트에 공개(Y) 문제가 없어요.'}</p>`);
 }
 async function tUploadSet() {
@@ -1972,6 +2014,42 @@ async function tSaveSet(i) {
   const s = TT.sets[i], g = k => $('#s' + i + k).value;
   const res = await run(() => api('tSaveSet', { set: { setId: s.setId, status: g('status'), passMark: g('pass'), orderLock: g('lock'), allOn: g('all'), allCount: g('cnt'), code: g('code').trim() } }));
   if (res) { toast('저장했어요.'); showTeacher('sets'); }
+}
+// 스테이지(영역) 열기/닫기: 닫힌 스테이지는 학생 지도에서 숨고, 통과 수·종합 시험에서도 빠져요
+function tOpenClose(i) {
+  const s = TT.sets[i], st = {};
+  s.areas.forEach(a => { st[a.area] = !(s.closed || {})[a.area]; });
+  const paint = () => {
+    $('#ocList').innerHTML = s.areas.map(a => `<button class="ocBtn ${st[a.area] ? 'on' : ''}" data-area="${esc(a.area)}">
+      <span class="ocNo">${esc(a.area)}</span><span class="ocBd">${esc(a.badge || '📘')}</span><span class="ocNm">${esc(a.name)}</span>
+      <span class="chip ${st[a.area] ? 'st-통과' : 'st-잠김'}">${st[a.area] ? '열림' : '닫힘 🔒'}</span></button>`).join('');
+    $('#ocList').querySelectorAll('.ocBtn').forEach(b => b.onclick = () => { st[b.dataset.area] = !st[b.dataset.area]; paint(); });
+    $('#ocCount').textContent = `열림 ${Object.values(st).filter(Boolean).length} / ${s.areas.length}`;
+  };
+  const setAll = v => { s.areas.forEach(a => { st[a.area] = v; }); paint(); };
+  const upTo = () => {
+    const n = $('#ocUpto').value; if (!n) return;
+    s.areas.forEach(a => { st[a.area] = (parseFloat(a.area) || 0) <= parseFloat(n); }); paint();
+  };
+  openModal(`<h3>스테이지 열기/닫기</h3>
+    <div class="muted small mb">${esc(s.name)} · 눌러서 열고 닫아요. <b>닫힌 스테이지</b>는 학생 지도에 보이지 않고, 통과 수와 종합 시험에서도 빠져요. 학생 기록은 지워지지 않아요.</div>
+    <div class="row mb" style="gap:8px;flex-wrap:wrap">
+      <button class="btn small line" id="ocAllOn">모두 열기</button><button class="btn small gray" id="ocAllOff">모두 닫기</button>
+      <select id="ocUpto" class="inp" style="max-width:200px;min-height:46px;font-size:17px"><option value="">○번까지만 열기</option>${s.areas.map(a => `<option value="${esc(a.area)}">${esc(a.area)}번까지 열기</option>`).join('')}</select>
+      <span class="muted small" id="ocCount"></span></div>
+    <div id="ocList" class="ocList"></div>
+    <div class="actions"><button class="btn gray grow" onclick="closeModal()">취소</button><button class="btn grow" id="ocSave">저장</button></div>`, 'wide');
+  $('#ocAllOn').onclick = () => setAll(true);
+  $('#ocAllOff').onclick = () => setAll(false);
+  $('#ocUpto').onchange = upTo;
+  paint();
+  $('#ocSave').onclick = async () => {
+    const closed = {};
+    s.areas.forEach(a => { closed[a.area] = !st[a.area]; });
+    closeModal();
+    const res = await run(() => api('tSaveDeadlines', { setId: s.setId, closed }));
+    if (res) { toast('스테이지 열림/닫힘을 저장했어요.'); showTeacher('sets'); }
+  };
 }
 // 영역별 마감일 정하기
 function tDeadlines(i) {
