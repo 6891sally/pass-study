@@ -352,6 +352,16 @@ var CORE = (function () {
     if (Array.isArray(ans)) return ans.map(str).join(q.type === '순서' ? ' → ' : ' | ');
     return str(ans);
   }
+  // 학생에게 보여 줄 정답 글
+  function answerForShow(q) {
+    if (q.type === '순서') return splitList(q.answer, '→').join(' → ');
+    if (q.type === '여러답') {
+      var items = splitList(q.answer, ';').map(function (it) { return splitList(it, '/')[0] || ''; });
+      if (q.labels.length) return items.map(function (it, i) { return (q.labels[i] || (i + 1) + '번째') + ': ' + it; }).join(' · ');
+      return items.join(', ') + (items.length > q.boxes ? ' (이 중 ' + q.boxes + '개)' : '');
+    }
+    return q.answer;
+  }
 
   /* ---------- 힌트 (학습모드) ---------- */
   var CHO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ';
@@ -674,10 +684,10 @@ var CORE = (function () {
     var info = mapInfo(db, me.no, setId), a = findArea(info, area);
     if (!info.examOn) throw fail('아직 시험이 열리지 않았어요.');
     if (!a) throw fail('영역을 찾을 수 없어요.');
-    if (a.state === '통과') throw fail('이미 통과한 시험이에요.');
     if (a.state === '재시험대기') throw fail('오답 다시 풀기를 먼저 끝내야 재시험을 볼 수 있어요.');
     if (a.state === '잠김') throw fail(area === ALL ? '모든 영역을 통과해야 종합 시험을 볼 수 있어요.' : '앞 영역을 먼저 통과해야 열려요.');
-    if (a.state !== '시험가능' && a.state !== '학습중') throw fail('지금은 시험을 볼 수 없어요.');
+    // 통과한 뒤에도 점수를 올리려고 다시 볼 수 있어요 (통과는 그대로, 최고점만 바뀌어요)
+    if (a.state !== '시험가능' && a.state !== '학습중' && a.state !== '통과') throw fail('지금은 시험을 볼 수 없어요.');
     var code = str(info.cfg['시험코드']);
     if (code && norm(req.code) !== norm(code)) throw fail(str(req.code) ? '시험 코드가 맞지 않아요.' : '시험 코드를 입력하세요.', { needCode: true });
 
@@ -718,7 +728,12 @@ var CORE = (function () {
     att['소요초'] = String(Math.round((env.now - attemptMs(att['응시ID'])) / 1000));
     put(db, '응시기록', att);
     applyResult(db, att, wrong, passed, score, true);
-    return { score: score, correct: correct, total: total, passed: passed, passMark: mark, wrongIds: wrong };
+    // 틀린 문제 알려 주기: 문제, 내 답, 정답, 해설
+    var wrongInfo = wrong.map(function (qid) {
+      var q = qmap[qid];
+      return { id: qid, type: q.type, text: q.text, mine: ansText(q, answers[qid]), answer: answerForShow(q), explain: q.explain };
+    });
+    return { score: score, correct: correct, total: total, passed: passed, passMark: mark, wrongIds: wrong, wrong: wrongInfo };
   };
 
   actions.abandonExam = function (db, req, env) {
@@ -1454,8 +1469,11 @@ function areaSheet(i) {
     btns = `<button class="btn warn block" onclick="closeModal();startStudy('${esc(a.area)}','review')">오답 다시 풀기</button>` +
       `<button class="btn block" disabled>재시험 (잠김)</button>` + studyBtn('학습하기 (정답 카드)', 'line');
   } else if (a.state === '통과') {
-    body = `통과했어요! 최고 점수는 <b>${esc(a.best)}점</b>이에요.`;
-    btns = isAll ? `<button class="btn block" onclick="closeModal();showComplete()">완료 화면 보기</button>` : studyBtn('다시 학습하기', 'line');
+    body = `통과했어요! 최고 점수는 <b>${esc(a.best)}점</b>이에요.` +
+      (examOn ? '<br><span class="small muted">점수를 올리고 싶으면 다시 시험을 볼 수 있어요. 다시 봐도 통과는 그대로예요.</span>' : '');
+    const retake = examOn ? `<button class="btn block line" onclick="closeModal();examIntro('${esc(a.area)}')">다시 시험 보기 (점수 올리기)</button>` : '';
+    btns = isAll ? `<button class="btn block" onclick="closeModal();showComplete()">완료 화면 보기</button>` + retake
+      : retake + studyBtn('다시 학습하기', 'line');
   }
   openModal(`<div class="row"><span style="font-size:48px;${a.state === '통과' ? '' : 'filter:grayscale(1);opacity:.5'}">${esc(a.badge || '📘')}</span>
     <div style="flex:1"><div class="muted small">${isAll ? '' : esc(a.area) + '번 영역'}</div><h3 style="margin:0">${esc(a.name)}</h3></div>
@@ -1720,6 +1738,7 @@ async function examIntro(area) {
   view(topbar(`${esc(a.badge || '')} ${esc(a.name)}`, `<button onclick="showMap()">지도로</button>`, '<span class="modebadge">시험</span>') +
     `<div class="wrap"><div class="card mt">
       <h1 style="color:var(--exam)">${area === CORE.ALL ? '종합 시험' : '시험'} 안내</h1>
+      ${a.state === '통과' ? `<div class="fb info mt">이미 통과했어요 (최고 ${esc(a.best)}점). 다시 봐도 <b>통과는 그대로</b>이고, 더 높은 점수가 최고 점수로 남아요.</div>` : ''}
       <ul class="rules mt">
         <li>문제 <b>${a.count}개</b>, <b>${S.map.config.passMark}점 이상</b>이면 통과예요.</li>
         <li>답은 직접 써요. 막히면 <b>힌트</b>(초성, 첫 글자)를 볼 수 있어요.</li>
@@ -1836,19 +1855,38 @@ async function examSubmit() {
 function showResult(r) {
   const wrongPos = r.wrongIds.map(id => E.items.findIndex(q => q.id === id) + 1).filter(n => n > 0).sort((a, b) => a - b);
   const isAll = E.area.area === CORE.ALL;
-  if (r.passed) { showMap.justPassed = E.area.area; if (isAll) showMap.justCompleted = true; }
+  const wasPassed = E.area.state === '통과';   // 이미 통과한 영역을 점수 올리려고 다시 본 경우
+  if (r.passed && !wasPassed) { showMap.justPassed = E.area.area; if (isAll) showMap.justCompleted = true; }
+  const best = Math.max(r.score, parseFloat(E.area.best) || 0);
+  // 틀린 문제 자세히: 시험에 나온 순서대로
+  const wrong = (r.wrong || []).map(w => Object.assign({ pos: E.items.findIndex(q => q.id === w.id) + 1 }, w)).sort((a, b) => a.pos - b.pos);
+  const wrongList = wrong.map(w => `<div class="card mt" style="text-align:left">
+      <div class="qhead"><span class="qnum">${w.pos}번</span></div>
+      <div style="font-weight:800;font-size:21px;margin:6px 0 10px">${esc(w.text)}</div>
+      <div class="compare">
+        <div style="border-color:var(--bad);background:var(--bad-soft)"><div class="lb">내 답</div>${esc(w.mine) || '<span class="muted">(빈 답)</span>'}</div>
+        <div style="border-color:var(--ok);background:var(--ok-soft)"><div class="lb">${w.type === '서술' ? '모범 답안' : '정답'}</div><b>${esc(w.answer)}</b></div>
+      </div>
+      ${w.explain ? `<div class="small mt">${esc(w.explain)}</div>` : ''}
+    </div>`).join('');
+  const note = r.passed ? (wasPassed ? `잘했어요! 최고 점수는 <b>${best}점</b>이에요.` : '')
+    : wasPassed ? `이미 통과한 영역이라 <b>통과는 그대로</b>예요. 최고 점수는 <b>${best}점</b>이에요.`
+    : '<b>틀린 문제를 모두 다시 맞혀야</b> 재시험을 볼 수 있어요.';
   view(topbar(`${esc(E.area.badge || '')} ${esc(E.area.name)}`, '', '<span class="modebadge">시험 결과</span>') +
     `<div class="wrap"><div class="card center mt2">
-      ${r.passed ? `<div class="stamp" style="font-size:90px">${esc(E.area.badge || '🏅')}</div>` : ''}
+      ${r.passed ? `<div class="${wasPassed ? '' : 'stamp'}" style="font-size:90px">${esc(E.area.badge || '🏅')}</div>` : ''}
       <div class="result-score">${r.score}점</div>
       <div class="result-verdict ${r.passed ? 'ok' : 'bad'}">${r.passed ? '통과' : '미통과'}</div>
       <p class="muted">${r.total}문제 중 ${r.correct}문제 맞음 · 통과 기준 ${r.passMark}점</p>
-      ${wrongPos.length ? `<div class="mt">틀린 문제 번호</div><div class="wrongnums">${wrongPos.map(n => `<span>${n}번</span>`).join('')}</div>` : ''}
-      ${r.passed ? '' : '<p class="mt2"><b>틀린 문제를 모두 다시 맞혀야</b> 재시험을 볼 수 있어요.</p>'}
+      ${wrong.length ? `<div class="mt">틀린 문제 번호</div><div class="wrongnums">${wrong.map(w => `<span>${w.pos}번</span>`).join('')}</div>` : '<p class="mt"><b>모두 맞혔어요!</b></p>'}
+      ${note ? `<p class="mt2">${note}</p>` : ''}
       <div class="row center mt2">
-        ${r.passed ? '' : `<button class="btn big warn" onclick="startStudy('${esc(E.area.area)}','review')">오답 다시 풀기</button>`}
+        ${!r.passed && !wasPassed ? `<button class="btn big warn" onclick="startStudy('${esc(E.area.area)}','review')">오답 다시 풀기</button>` : ''}
+        ${wasPassed || (r.passed && r.score < 100) ? `<button class="btn big line" onclick="examIntro('${esc(E.area.area)}')">다시 시험 보기</button>` : ''}
         <button class="btn big line" onclick="showMap()">지도로</button></div>
-    </div></div>`, 'exam');
+    </div>
+    ${wrong.length ? `<h2 class="mt2">틀린 문제 확인하기</h2><p class="muted small">내 답과 정답을 비교해 보세요.</p>${wrongList}` : ''}
+    </div>`, 'exam');
 }
 function showComplete() {
   const m = S.map;
